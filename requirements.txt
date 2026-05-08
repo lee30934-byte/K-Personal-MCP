@@ -1,0 +1,25 @@
+# K-Personal-MCP 필요 패키지
+# 설치: pip install -r requirements.txt
+
+# MCP 프로토콜 (필수)
+mcp>=1.0.0
+
+# 컴퓨터 제어
+pyautogui>=0.9.54
+pygetwindow>=0.0.9
+Pillow>=10.0.0
+
+# 클립보드
+pyperclip>=1.8.2
+
+# 프로세스 관리
+psutil>=5.9.0
+
+# Phase 13 — UI Automation (Windows accessibility tree)
+# K님 마우스/키보드 안 점유하고 컨트롤 직접 조작
+uiautomation>=2.0.18
+
+# Phase 13 — 헤드리스 브라우저 자동화 (K님 화면 밖에서 동작)
+# 설치 후 별도 명령으로 브라우저 바이너리 받아야 함:
+#   python -m playwright install chromium
+playwright>=1.40.0

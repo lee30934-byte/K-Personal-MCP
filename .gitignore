@@ -1,0 +1,34 @@
+# K-Personal-MCP — gitignore
+# 개인 데이터 (todos / notes / habits / 스니펫) 절대 push 금지
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python 캐시 / 빌드 산출물
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# venv
+venv/
+.venv/
+env/
+.env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 임시
+*.log
+*.tmp
