@@ -32,3 +32,14 @@ Thumbs.db
 # 임시
 *.log
 *.tmp
+
+# KDA 가 박은 커스텀 plugin 의 백업 / 삭제 파일 (개인 PC 에서만 보존)
+*.bak
+*.deleted.bak
+
+# K 의 PC 마다 다른 커스텀 plugin 은 git 으로 push 하지 않음 (개인 환경).
+# K-Personal-MCP 의 base 에는 plugin __init__.py 와 example 만 있고,
+# K 가 KDA 에서 박는 plugin 들은 untracked 로 K 의 PC 에 머무름.
+modules/kda_plugins/*.py
+!modules/kda_plugins/__init__.py
+!modules/kda_plugins/kda_example.py
