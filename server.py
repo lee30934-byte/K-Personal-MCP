@@ -21,6 +21,18 @@ import asyncio
 import sys
 from pathlib import Path
 
+# K-Desktop-Agent fix (2026-05-21): 한국어 Windows + Python subprocess 의 stdout default
+# encoding 이 CP949 (cp949) 라 도구 description 의 한글이 깨져 JSON-RPC 응답이 broken.
+# KDA sidecar 의 JSON.parse 가 실패 → MCP 도구 0개. 영구 fix 는 server.py 자체에서
+# stdout/stderr 을 UTF-8 로 reconfigure.
+# Python 3.7+ 에서 작동, 구버전은 silent skip (TextIOWrapper.reconfigure 없음).
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 # 현재 파일 위치를 Python 경로에 추가 (modules 폴더를 찾기 위함)
 BASE_DIR = Path(__file__).parent
 sys.path.insert(0, str(BASE_DIR))
