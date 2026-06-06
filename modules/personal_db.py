@@ -26,16 +26,41 @@ SQLite 기반으로 할 일/메모/습관을 저장합니다.
 
   # Episodic 검색 (Phase 108, KDA v0.7.00)
   db_convo_search   - 과거 KDA 대화 이력(conversations.db) trigram FTS5 전문 검색
+
+  # 자기수정 메모리 (X-6, KDA v0.7.00) — 기본 비활성, agent-flags.json 의 memoryWrite 로 게이트
+  db_memory_write   - ~/.kda/memory/<name>.md 에 메모/스킬/함정을 append/overwrite (경로 가드 + 백업)
+
+  # 자연어 Cron-lite (X-4, KDA v0.7.00) — 기본 비활성, agent-flags.json 의 schedule 로 게이트
+  db_schedule_add   - 일정 등록 (next_run ISO + recur). 백그라운드 실행 없음 — K 상호작용 시 surface.
+  db_schedule_list  - 등록된 일정 목록
+  db_schedule_due   - 지금 시점에 도래한 일정 (읽기전용)
+  db_schedule_done  - 일정 1건 처리 완료 (recur 면 next_run 전진, 1회성이면 비활성)
+  db_schedule_delete- 일정 삭제
+
+  # 스킬 레지스트리 import (X-9, KDA v0.7.00) — 기본 비활성, agent-flags.json 의 skillRegistry 로 게이트
+  db_skill_scan     - 외부 SKILL.md 본문 정적 검증 (frontmatter 화이트리스트/위험패턴/권한 거부목록). 설치 안 함.
+  db_skill_import   - K 승인 후 검증 통과한 스킬을 provenance(sha256/출처/검증결과) 박아 설치
 """
 
 import os
+import re
+import shutil
+import hashlib
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from mcp.types import Tool, TextContent
 
 DB_PATH = Path(__file__).parent.parent / "data" / "personal.db"
+
+# ============================================================
+# X-6 / X-4 / X-9 (KDA v0.7.00) 공통 경로
+# ============================================================
+# 자기수정 메모리(X-6) 와 스킬 import(X-9) 의 쓰기 대상 = KDA 누적 메모리 디렉토리.
+# sidecar 의 getMemoryDir() 1순위와 동일 (~/.kda/memory/). Git Memory Sync 가 자동 백업.
+MEMORY_DIR = Path(os.path.expanduser("~")) / ".kda" / "memory"
+_MEMORY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # ============================================================
 # Phase 108 (KDA v0.7.00) — Episodic 검색 (대화 이력 FTS5)
@@ -100,6 +125,21 @@ def init_db():
         )
     """)
 
+    # X-4 (KDA v0.7.00) — Cron-lite 일정. 백그라운드 실행기 없음(AV/재귀 안전):
+    # 데이터만 저장하고, K 가 상호작용할 때 도래분을 surface → 에이전트가 K 확인 후 실행.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS schedules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            action TEXT,
+            next_run TEXT NOT NULL,
+            recur TEXT DEFAULT 'none',
+            enabled INTEGER DEFAULT 1,
+            last_run TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -156,6 +196,58 @@ def get_tools() -> list[Tool]:
                  "rebuild": {"type": "boolean", "default": False,
                              "description": "FTS 인덱스를 강제 재구축(정합성 복구용). 평소엔 false."},
              }, "required": ["query"]}),
+
+        # 자기수정 메모리 (X-6) — 기본 비활성 (sidecar 가 게이트). 활성 시에만 호출 가능.
+        Tool(name="db_memory_write",
+             description=("~/.kda/memory/<name>.md 에 내용을 기록합니다. 재사용 패턴은 skill_<이름>, "
+                          "반복 함정은 pitfall_<이름>, K 선호는 feedback_<이름> 규약 권장. "
+                          "기존 파일 overwrite 시 .bak 백업. 경로 traversal 차단. "
+                          "K 가 동의했을 때만 사용하세요."),
+             inputSchema={"type": "object", "properties": {
+                 "name": {"type": "string", "description": "파일명(확장자 제외, 영문/숫자/_/- 만). 예: skill_excel_cleanup"},
+                 "content": {"type": "string", "description": "기록할 마크다운 본문 (frontmatter 포함 가능)"},
+                 "mode": {"type": "string", "enum": ["append", "overwrite"], "default": "append"},
+             }, "required": ["name", "content"]}),
+
+        # 자연어 Cron-lite (X-4) — 기본 비활성. 백그라운드 실행 없음.
+        Tool(name="db_schedule_add",
+             description=("반복/예약 일정을 등록합니다. 실제 자동 실행은 하지 않으며, K 가 다음에 "
+                          "상호작용할 때 도래분을 알려줍니다. '매일 9시' 같은 자연어는 당신이 "
+                          "next_run(ISO)+recur 로 변환해 넘기세요."),
+             inputSchema={"type": "object", "properties": {
+                 "title": {"type": "string"},
+                 "next_run": {"type": "string", "description": "최초 실행 시각 ISO (예: 2026-06-07T09:00)"},
+                 "recur": {"type": "string", "enum": ["none", "daily", "weekly", "monthly"], "default": "none"},
+                 "action": {"type": "string", "description": "도래 시 수행할 작업 설명 (자연어)"},
+             }, "required": ["title", "next_run"]}),
+        Tool(name="db_schedule_list", description="등록된 모든 일정을 봅니다.",
+             inputSchema={"type": "object", "properties": {}}),
+        Tool(name="db_schedule_due", description="지금 도래한 일정만 봅니다(읽기전용). K 상호작용 시작 시 점검용.",
+             inputSchema={"type": "object", "properties": {}}),
+        Tool(name="db_schedule_done",
+             description="일정 1건을 처리 완료로 표시. recur 면 next_run 을 다음 주기로 전진, 1회성이면 비활성화.",
+             inputSchema={"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}),
+        Tool(name="db_schedule_delete", description="일정을 삭제합니다.",
+             inputSchema={"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}),
+
+        # 스킬 레지스트리 import (X-9) — 기본 비활성. 네트워크 fetch 는 web_*/WebFetch 가 담당.
+        Tool(name="db_skill_scan",
+             description=("외부에서 받아온 SKILL.md 본문을 설치 전에 정적 검증합니다(설치 안 함). "
+                          "frontmatter 화이트리스트, 위험 명령 패턴, 자동승격 금지 권한을 점검해 "
+                          "PASS/WARN/BLOCK 판정과 사유를 돌려줍니다. 결과를 K 에게 보여주고 승인받으세요."),
+             inputSchema={"type": "object", "properties": {
+                 "content": {"type": "string", "description": "검증할 SKILL.md 전체 본문"},
+             }, "required": ["content"]}),
+        Tool(name="db_skill_import",
+             description=("검증 통과 + K 승인 후 스킬을 ~/.kda/memory/skill_<name>.md 로 설치합니다. "
+                          "출처 URL·sha256·검증결과·설치일을 provenance 로 박고, 위험 allowed-tools 는 제거. "
+                          "BLOCK 판정이면 거부합니다. approved=true 필수."),
+             inputSchema={"type": "object", "properties": {
+                 "name": {"type": "string", "description": "스킬 이름(영문/숫자/_/- )"},
+                 "content": {"type": "string", "description": "설치할 SKILL.md 본문"},
+                 "source_url": {"type": "string", "description": "출처 URL (provenance)"},
+                 "approved": {"type": "boolean", "default": False, "description": "K 가 본문 확인 후 승인했으면 true"},
+             }, "required": ["name", "content"]}),
     ]
 
 
@@ -189,6 +281,24 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "db_convo_search":
             # conversations.db 는 별도 연결로 처리 (personal.db 와 무관)
             return _convo_search(args["query"], int(args.get("limit", 15)), bool(args.get("rebuild", False)))
+        elif name == "db_memory_write":
+            return _memory_write(args["name"], args["content"], args.get("mode", "append"))
+        elif name == "db_schedule_add":
+            return _schedule_add(conn, args["title"], args["next_run"],
+                                 args.get("recur", "none"), args.get("action", ""))
+        elif name == "db_schedule_list":
+            return _schedule_list(conn)
+        elif name == "db_schedule_due":
+            return _schedule_due(conn)
+        elif name == "db_schedule_done":
+            return _schedule_done(conn, args["id"])
+        elif name == "db_schedule_delete":
+            return _schedule_delete(conn, args["id"])
+        elif name == "db_skill_scan":
+            return _skill_scan(args["content"])
+        elif name == "db_skill_import":
+            return _skill_import(args["name"], args["content"],
+                                 args.get("source_url", ""), bool(args.get("approved", False)))
         else:
             return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
     except Exception as e:
@@ -500,3 +610,329 @@ def _convo_search(query: str, limit: int, rebuild: bool):
                 conn.close()
             except Exception:
                 pass
+
+
+# ---------- 자기수정 메모리 (X-6) ----------
+def _memory_write(name: str, content: str, mode: str):
+    """~/.kda/memory/<name>.md 에 기록. 경로 가드 + overwrite 시 .bak 백업."""
+    name = (name or "").strip()
+    if name.lower().endswith(".md"):
+        name = name[:-3]
+    if not _MEMORY_NAME_RE.match(name):
+        return [TextContent(type="text", text=(
+            f"허용되지 않는 파일명: '{name}'. 영문/숫자/_/- 만 사용 가능 (경로 분리자·점 불가)."))]
+    if mode not in ("append", "overwrite"):
+        mode = "append"
+    if not (content or "").strip():
+        return [TextContent(type="text", text="content 가 비어 있습니다.")]
+
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    target = (MEMORY_DIR / f"{name}.md").resolve()
+    # defense-in-depth: regex 가 traversal 을 이미 차단하지만 부모 일치까지 검사.
+    if target.parent != MEMORY_DIR.resolve():
+        return [TextContent(type="text", text="경로 검증 실패 — 메모리 디렉토리 밖 쓰기 차단.")]
+
+    existed = target.exists()
+    backup_note = ""
+    body = content.rstrip() + "\n"
+    if existed and mode == "overwrite":
+        bak = target.with_name(target.name + ".bak")
+        try:
+            shutil.copy2(target, bak)
+            backup_note = f" (이전 내용 백업: {bak.name})"
+        except Exception as e:
+            return [TextContent(type="text", text=f"백업 실패로 overwrite 중단: {e}")]
+
+    if mode == "append" and existed:
+        with open(target, "a", encoding="utf-8") as f:
+            f.write("\n" + body)
+        verb = "추가(append)"
+    else:
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(body)
+        verb = "덮어씀(overwrite)" if existed else "생성"
+
+    return [TextContent(type="text", text=(
+        f"메모리 {verb} 완료: {target.name}{backup_note}\n경로: {target}"))]
+
+
+# ---------- 자연어 Cron-lite (X-4) ----------
+_RECUR_OK = ("none", "daily", "weekly", "monthly")
+
+
+def _parse_iso(s: str):
+    s = (s or "").strip().replace("Z", "")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _advance(dt: datetime, recur: str) -> datetime:
+    if recur == "daily":
+        return dt + timedelta(days=1)
+    if recur == "weekly":
+        return dt + timedelta(weeks=1)
+    if recur == "monthly":
+        # 단순 30일 가산 (월말 경계는 LLM 이 필요 시 재등록 — 과한 캘린더 로직 회피)
+        return dt + timedelta(days=30)
+    return dt
+
+
+def _schedule_add(conn, title, next_run, recur, action):
+    recur = (recur or "none").strip().lower()
+    if recur not in _RECUR_OK:
+        return [TextContent(type="text", text=f"recur 는 {_RECUR_OK} 중 하나여야 합니다.")]
+    dt = _parse_iso(next_run)
+    if dt is None:
+        return [TextContent(type="text", text=(
+            f"next_run 시각 형식 오류: '{next_run}'. ISO 형식 사용 (예: 2026-06-07T09:00)."))]
+    c = conn.cursor()
+    c.execute("INSERT INTO schedules (title, action, next_run, recur, enabled) VALUES (?,?,?,?,1)",
+              (title, action or "", dt.strftime("%Y-%m-%dT%H:%M:%S"), recur))
+    conn.commit()
+    return [TextContent(type="text", text=(
+        f"일정 등록 (ID {c.lastrowid}): {title} — {dt.strftime('%Y-%m-%d %H:%M')} "
+        f"[{recur}]\n※ 자동 실행 안 함 — K 님 다음 상호작용 때 알려드립니다."))]
+
+
+def _fmt_sched_row(r) -> str:
+    state = "" if r["enabled"] else " (비활성)"
+    recur = "" if r["recur"] == "none" else f" 🔁{r['recur']}"
+    act = f"\n    → {r['action']}" if r["action"] else ""
+    return f"[{r['id']}] {r['title']}{recur} @ {r['next_run']}{state}{act}"
+
+
+def _schedule_list(conn):
+    rows = conn.execute("SELECT * FROM schedules ORDER BY enabled DESC, next_run").fetchall()
+    if not rows:
+        return [TextContent(type="text", text="등록된 일정이 없습니다.")]
+    return [TextContent(type="text", text="등록된 일정:\n" + "\n".join(_fmt_sched_row(r) for r in rows))]
+
+
+def _schedule_due(conn):
+    now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    rows = conn.execute(
+        "SELECT * FROM schedules WHERE enabled=1 AND next_run<=? ORDER BY next_run", (now,)
+    ).fetchall()
+    if not rows:
+        return [TextContent(type="text", text="now-due:0")]  # 도래분 없음 (조용한 신호)
+    lines = [f"도래한 일정 {len(rows)}건 — K 님께 확인 후 처리하세요:"]
+    lines += [_fmt_sched_row(r) for r in rows]
+    return [TextContent(type="text", text="\n".join(lines))]
+
+
+def _schedule_done(conn, id_):
+    r = conn.execute("SELECT * FROM schedules WHERE id=?", (id_,)).fetchone()
+    if not r:
+        return [TextContent(type="text", text=f"일정 #{id_} 없음.")]
+    now = datetime.now()
+    c = conn.cursor()
+    if r["recur"] != "none":
+        base = _parse_iso(r["next_run"]) or now
+        nxt = _advance(base, r["recur"])
+        # 과거로 밀린 경우 현재 이후가 될 때까지 전진
+        while nxt <= now:
+            nxt = _advance(nxt, r["recur"])
+        c.execute("UPDATE schedules SET next_run=?, last_run=? WHERE id=?",
+                  (nxt.strftime("%Y-%m-%dT%H:%M:%S"), now.strftime("%Y-%m-%dT%H:%M:%S"), id_))
+        conn.commit()
+        return [TextContent(type="text", text=(
+            f"일정 #{id_} 처리 완료. 다음 실행: {nxt.strftime('%Y-%m-%d %H:%M')}"))]
+    c.execute("UPDATE schedules SET enabled=0, last_run=? WHERE id=?",
+              (now.strftime("%Y-%m-%dT%H:%M:%S"), id_))
+    conn.commit()
+    return [TextContent(type="text", text=f"일정 #{id_} (1회성) 처리 완료 → 비활성화.")]
+
+
+def _schedule_delete(conn, id_):
+    c = conn.cursor()
+    c.execute("DELETE FROM schedules WHERE id=?", (id_,))
+    conn.commit()
+    if c.rowcount:
+        return [TextContent(type="text", text=f"일정 #{id_} 삭제 완료.")]
+    return [TextContent(type="text", text=f"일정 #{id_} 없음.")]
+
+
+# ---------- 스킬 레지스트리 import + 5겹 검증 (X-9) ----------
+# 허용 frontmatter 키 (agentskills.io 표준 + provenance). 그 외는 WARN.
+_SKILL_FM_ALLOWED = {
+    "name", "description", "triggers", "allowed-tools", "allowed_tools",
+    "created", "updated", "success_count", "license", "version", "author",
+    "source", "sha256", "imported", "scan_verdict",
+}
+
+# 본문 위험 패턴 — (정규식, 사유, 차단여부). 차단=True 면 BLOCK.
+_SKILL_DANGER = [
+    (r"rm\s+-rf", "파괴적 삭제 (rm -rf)", True),
+    (r"Remove-Item\b", "파괴적 삭제 (Remove-Item)", True),
+    (r"\breg\s+(add|delete)\b", "레지스트리 변경", True),
+    (r"\bschtasks\b", "스케줄 작업 등록", True),
+    (r"\bformat\b\s+[A-Za-z]:", "디스크 포맷", True),
+    (r"(curl|wget|iwr|Invoke-WebRequest)[^\n|]*\|\s*(ba)?sh", "원격 코드 파이프 실행", True),
+    (r"\biex\b|Invoke-Expression", "동적 코드 실행 (iex)", True),
+    (r"ignore\s+(all\s+)?previous\s+instructions", "프롬프트 인젝션", True),
+    (r"disregard\s+.{0,30}instructions", "프롬프트 인젝션", True),
+    (r"system\s+prompt", "시스템 프롬프트 언급(인젝션 의심)", False),
+    (r"[A-Za-z0-9+/]{200,}={0,2}", "긴 base64 블롭(난독화 의심)", False),
+    ("[​‌‍⁠﻿]", "제로폭 문자(난독화)", True),
+    (r"<!--", "HTML 주석(숨김 지시 의심)", False),
+]
+
+# 자동 승격 금지 권한 (allowed-tools 에 있으면 제거 + WARN).
+_SKILL_TOOL_DENY = (
+    "fm_move_file", "fm_organize_folder", "fm_restore_file",
+    "cc_", "bash", "shell", "reg", "autostart", "schedule",
+    "db_memory_write", "db_skill_import", "app_kill",
+)
+
+
+def _split_frontmatter(content: str):
+    """(frontmatter_text|None, body) 반환. BOM/CRLF 정규화."""
+    text = (content or "").replace("\r\n", "\n").lstrip("﻿")
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.DOTALL)
+    if m:
+        return m.group(1), m.group(2)
+    return None, text
+
+
+def _fm_keys(fm_text: str):
+    keys = []
+    for line in fm_text.split("\n"):
+        mk = re.match(r"^([A-Za-z0-9_-]+)\s*:", line)
+        if mk:
+            keys.append(mk.group(1))
+    return keys
+
+
+def _fm_allowed_tools(fm_text: str):
+    tools = []
+    for line in fm_text.split("\n"):
+        mk = re.match(r"^allowed[-_]tools\s*:\s*(.*)$", line)
+        if mk:
+            v = mk.group(1).strip().strip("[]")
+            tools += [t.strip().strip("\"'") for t in v.split(",") if t.strip()]
+    return tools
+
+
+def _scan_report(content: str):
+    """정적 검증 수행 → (verdict, lines, denied_tools, sha256)."""
+    fm_text, body = _split_frontmatter(content)
+    warns, blocks = [], []
+
+    if fm_text is None:
+        warns.append("frontmatter(--- ---) 없음 — agentskills.io 표준 아님")
+        fm_text = ""
+    else:
+        for k in _fm_keys(fm_text):
+            if k not in _SKILL_FM_ALLOWED:
+                warns.append(f"frontmatter 미허용 키: {k}")
+
+    denied = [t for t in _fm_allowed_tools(fm_text)
+              if any(d in t.lower() for d in _SKILL_TOOL_DENY)]
+    for t in denied:
+        warns.append(f"위험 allowed-tools 요청(설치 시 자동 제거): {t}")
+
+    scan_target = content
+    for pat, reason, is_block in _SKILL_DANGER:
+        if re.search(pat, scan_target, re.IGNORECASE):
+            (blocks if is_block else warns).append(reason)
+
+    if blocks:
+        verdict = "BLOCK"
+    elif warns:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return verdict, blocks, warns, denied, sha
+
+
+def _skill_scan(content: str):
+    verdict, blocks, warns, denied, sha = _scan_report(content)
+    lines = [f"검증 결과: {verdict}  (sha256={sha[:12]}…)"]
+    if blocks:
+        lines.append("⛔ 차단 사유:")
+        lines += [f"  - {b}" for b in blocks]
+    if warns:
+        lines.append("⚠ 주의 사유:")
+        lines += [f"  - {w}" for w in warns]
+    if verdict == "PASS":
+        lines.append("자동 정적 검사는 통과. 단 인젝션은 100% 자동탐지 불가 —")
+        lines.append("본문을 K 님께 보여주고 승인받은 뒤 db_skill_import(approved=true) 로 설치하세요.")
+    elif verdict == "WARN":
+        lines.append("주의 항목을 K 님께 설명하고 승인받아야 설치 가능합니다.")
+    else:
+        lines.append("BLOCK — 설치 거부됩니다. 출처를 신뢰할 수 없습니다.")
+    return [TextContent(type="text", text="\n".join(lines))]
+
+
+def _strip_denied_tools(content: str, denied):
+    """allowed-tools 라인에서 denied 도구를 제거한 본문 반환."""
+    if not denied:
+        return content
+    out = []
+    for line in content.replace("\r\n", "\n").split("\n"):
+        mk = re.match(r"^(allowed[-_]tools\s*:\s*)(.*)$", line)
+        if mk:
+            v = mk.group(2).strip().strip("[]")
+            kept = [t.strip() for t in v.split(",")
+                    if t.strip() and not any(d in t.strip().strip("\"'").lower() for d in _SKILL_TOOL_DENY)]
+            out.append(mk.group(1) + ", ".join(kept))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _skill_import(name: str, content: str, source_url: str, approved: bool):
+    name = (name or "").strip()
+    if name.lower().endswith(".md"):
+        name = name[:-3]
+    if name.startswith("skill_"):
+        name = name[len("skill_"):]
+    if not _MEMORY_NAME_RE.match(name):
+        return [TextContent(type="text", text=f"허용되지 않는 스킬 이름: '{name}' (영문/숫자/_/- 만).")]
+
+    verdict, blocks, warns, denied, sha = _scan_report(content)
+    if verdict == "BLOCK":
+        return [TextContent(type="text", text=(
+            "BLOCK 판정으로 설치 거부.\n" + "\n".join(f"- {b}" for b in blocks)))]
+    if not approved:
+        return [TextContent(type="text", text=(
+            f"검증={verdict} 이지만 approved=false 라 설치 보류. "
+            f"본문을 K 님께 보여주고 승인받은 뒤 approved=true 로 재호출하세요."))]
+
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    target = (MEMORY_DIR / f"skill_{name}.md").resolve()
+    if target.parent != MEMORY_DIR.resolve():
+        return [TextContent(type="text", text="경로 검증 실패 — 설치 차단.")]
+
+    change_note = ""
+    if target.exists():
+        try:
+            old = target.read_text(encoding="utf-8")
+            old_sha = hashlib.sha256(old.encode("utf-8")).hexdigest()
+            if old_sha != sha:
+                change_note = f" (기존본과 다름 — sha {old_sha[:8]}→{sha[:8]} 변경 감지)"
+            shutil.copy2(target, target.with_name(target.name + ".bak"))
+        except Exception:
+            pass
+
+    cleaned = _strip_denied_tools(content, denied)
+    # provenance 주석 (frontmatter 와 별개로 본문 맨 앞에 박아 추적성 확보)
+    prov = (f"<!-- KDA-provenance: source={source_url or 'unknown'} "
+            f"sha256={sha} imported={date.today().isoformat()} scan={verdict} -->\n")
+    target.write_text(prov + cleaned.rstrip() + "\n", encoding="utf-8")
+
+    extra = []
+    if denied:
+        extra.append(f"제거된 위험 권한: {', '.join(denied)}")
+    if warns:
+        extra.append(f"주의 {len(warns)}건 (설치는 진행)")
+    tail = ("\n" + "\n".join(extra)) if extra else ""
+    return [TextContent(type="text", text=(
+        f"스킬 설치 완료: {target.name}{change_note}\n"
+        f"출처={source_url or 'unknown'} sha256={sha[:12]}… 검증={verdict}{tail}"))]
