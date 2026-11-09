@@ -23,6 +23,16 @@ import io
 from mcp.types import Tool, TextContent, ImageContent
 from .tool_errors import ToolFailure, tool_failure
 
+def _pattern_id(auto, name: str):
+    """uiautomation 버전별 PatternId 이름 차이 흡수 (2.0.x: InvokePattern, 일부 문서: InvokePatternId)."""
+    pid = getattr(auto.PatternId, name, None)
+    if pid is None:
+        pid = getattr(auto.PatternId, name + "Id", None)
+    if pid is None:
+        raise AttributeError(f"uiautomation PatternId 에 {name} 이 없습니다")
+    return pid
+
+
 # 안전을 위해 failsafe 활성화 (마우스를 화면 왼쪽 위 모서리로 옮기면 자동 중단)
 import pyautogui
 pyautogui.FAILSAFE = True
@@ -316,7 +326,7 @@ def _focused_value():
         ctrl = auto.GetFocusedControl()
         if ctrl is None:
             return None
-        vp = ctrl.GetPattern(auto.PatternId.ValuePatternId)
+        vp = ctrl.GetPattern(_pattern_id(auto, "ValuePattern"))
         if not vp:
             return None
         return vp.Value

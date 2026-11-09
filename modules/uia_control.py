@@ -32,6 +32,16 @@ import json
 from mcp.types import Tool, TextContent
 from .tool_errors import ToolFailure, tool_failure
 
+def _pattern_id(auto, name: str):
+    """uiautomation 버전별 PatternId 이름 차이 흡수 (2.0.x: InvokePattern, 일부 문서: InvokePatternId)."""
+    pid = getattr(auto.PatternId, name, None)
+    if pid is None:
+        pid = getattr(auto.PatternId, name + "Id", None)
+    if pid is None:
+        raise AttributeError(f"uiautomation PatternId 에 {name} 이 없습니다")
+    return pid
+
+
 # 지연 import — uiautomation 미설치 환경에서도 K-Personal MCP 자체는 살아남게.
 _uia = None
 _uia_import_error = None
@@ -295,7 +305,7 @@ def _node_summary(ctrl, auto) -> dict:
         info["offscreen"] = False
     # ValuePattern (있으면 값 포함)
     try:
-        vp = ctrl.GetPattern(auto.PatternId.ValuePatternId)
+        vp = ctrl.GetPattern(_pattern_id(auto, "ValuePattern"))
         if vp:
             info["value"] = _truncate(vp.Value, MAX_VALUE_LEN)
     except Exception:
@@ -461,7 +471,7 @@ def _click(auto, args, by: str) -> list:
 
     # 1) Invoke (가장 일반적)
     try:
-        ip = ctrl.GetPattern(auto.PatternId.InvokePatternId)
+        ip = ctrl.GetPattern(_pattern_id(auto, "InvokePattern"))
         if ip:
             ip.Invoke()
             method_used = "Invoke"
@@ -471,7 +481,7 @@ def _click(auto, args, by: str) -> list:
     # 2) SelectionItem (라디오/리스트 항목)
     if method_used is None:
         try:
-            sp = ctrl.GetPattern(auto.PatternId.SelectionItemPatternId)
+            sp = ctrl.GetPattern(_pattern_id(auto, "SelectionItemPattern"))
             if sp:
                 sp.Select()
                 method_used = "Select"
@@ -481,7 +491,7 @@ def _click(auto, args, by: str) -> list:
     # 3) Toggle (체크박스)
     if method_used is None:
         try:
-            tp = ctrl.GetPattern(auto.PatternId.TogglePatternId)
+            tp = ctrl.GetPattern(_pattern_id(auto, "TogglePattern"))
             if tp:
                 tp.Toggle()
                 method_used = "Toggle"
@@ -491,7 +501,7 @@ def _click(auto, args, by: str) -> list:
     # 4) ExpandCollapse (메뉴/트리)
     if method_used is None:
         try:
-            ep = ctrl.GetPattern(auto.PatternId.ExpandCollapsePatternId)
+            ep = ctrl.GetPattern(_pattern_id(auto, "ExpandCollapsePattern"))
             if ep:
                 ep.Expand()
                 method_used = "Expand"
@@ -521,7 +531,7 @@ def _set_text(auto, args) -> list:
 
     # 1) ValuePattern (안전)
     try:
-        vp = ctrl.GetPattern(auto.PatternId.ValuePatternId)
+        vp = ctrl.GetPattern(_pattern_id(auto, "ValuePattern"))
         if vp and not vp.IsReadOnly:
             vp.SetValue(text)
             try:
@@ -586,7 +596,7 @@ def _invoke(auto, args) -> list:
         raise ToolFailure(err)
     info = _node_summary(ctrl, auto)
     try:
-        ip = ctrl.GetPattern(auto.PatternId.InvokePatternId)
+        ip = ctrl.GetPattern(_pattern_id(auto, "InvokePattern"))
         if ip is None:
             raise ToolFailure(f"InvokePattern 미지원: {info['role']} \"{info['name']}\"")
         ip.Invoke()
