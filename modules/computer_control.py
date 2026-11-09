@@ -22,6 +22,7 @@ import base64
 import io
 from mcp.types import Tool, TextContent, ImageContent
 from .tool_errors import ToolFailure, tool_failure
+from .input_guard import input_lock, check_target, foreground_title, TARGET_WINDOW_SCHEMA
 
 def _pattern_id(auto, name: str):
     """uiautomation 버전별 PatternId 이름 차이 흡수 (2.0.x: InvokePattern, 일부 문서: InvokePatternId)."""
@@ -87,6 +88,7 @@ def get_tools() -> list[Tool]:
                     "y": {"type": "integer", "description": "클릭할 Y 좌표 (선택)"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                     "clicks": {"type": "integer", "description": "클릭 횟수", "default": 1},
+                    "target_window": TARGET_WINDOW_SCHEMA,
                 },
             },
         ),
@@ -103,6 +105,7 @@ def get_tools() -> list[Tool]:
                 "properties": {
                     "text": {"type": "string", "description": "입력할 텍스트"},
                     "interval": {"type": "number", "description": "글자 사이 간격(초)", "default": 0.02},
+                    "target_window": TARGET_WINDOW_SCHEMA,
                 },
                 "required": ["text"],
             },
@@ -118,6 +121,7 @@ def get_tools() -> list[Tool]:
                         "items": {"type": "string"},
                         "description": "동시에 누를 키 목록. 예: ['ctrl','shift','esc']",
                     },
+                    "target_window": TARGET_WINDOW_SCHEMA,
                 },
                 "required": ["keys"],
             },
@@ -154,33 +158,49 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "cc_screenshot_region":
             return _screenshot(region=(args["x"], args["y"], args["width"], args["height"]))
         elif name == "cc_mouse_move":
-            pyautogui.moveTo(args["x"], args["y"], duration=args.get("duration", 0.3))
+            with input_lock():
+                pyautogui.moveTo(args["x"], args["y"], duration=args.get("duration", 0.3))
             return [TextContent(type="text", text=f"마우스를 ({args['x']}, {args['y']})로 이동했습니다.")]
         elif name == "cc_mouse_click":
             x = args.get("x")
             y = args.get("y")
             button = args.get("button", "left")
             clicks = args.get("clicks", 1)
-            if x is not None and y is not None:
-                pyautogui.click(x, y, clicks=clicks, button=button)
-            else:
-                pyautogui.click(clicks=clicks, button=button)
-            return [TextContent(type="text", text=f"{button} 버튼을 {clicks}번 클릭했습니다.")]
+            with input_lock():
+                before = check_target(args.get("target_window"))
+                if x is not None and y is not None:
+                    pyautogui.click(x, y, clicks=clicks, button=button)
+                else:
+                    pyautogui.click(clicks=clicks, button=button)
+                time.sleep(0.2)
+                after = foreground_title()
+            return [TextContent(type="text", text=(
+                f"{button} 버튼 {clicks}번 클릭 — unverified(클릭 효과는 화면/UIA 로 확인 필요). "
+                f"맨 앞 창: '{before}' → '{after}'"))]
         elif name == "cc_mouse_position":
             x, y = pyautogui.position()
             return [TextContent(type="text", text=f"현재 마우스 위치: ({x}, {y})")]
         elif name == "cc_keyboard_type":
-            return _type_text(args["text"], float(args.get("interval", 0.02)))
+            with input_lock():
+                fg = check_target(args.get("target_window"))
+                result = _type_text(args["text"], float(args.get("interval", 0.02)))
+            return result + [TextContent(type="text", text=f"맨 앞 창: '{fg}'")]
         elif name == "cc_keyboard_hotkey":
-            pyautogui.hotkey(*args["keys"])
-            return [TextContent(type="text", text=f"단축키 {'+'.join(args['keys'])} 실행 완료.")]
+            with input_lock():
+                before = check_target(args.get("target_window"))
+                pyautogui.hotkey(*args["keys"])
+                time.sleep(0.2)
+                after = foreground_title()
+            return [TextContent(type="text", text=(
+                f"단축키 {'+'.join(args['keys'])} 전송 — unverified. 맨 앞 창: '{before}' → '{after}'"))]
         elif name == "cc_screen_size":
             w, h = pyautogui.size()
             return [TextContent(type="text", text=f"화면 크기: {w} x {h}")]
         elif name == "cc_list_windows":
             return _list_windows()
         elif name == "cc_focus_window":
-            return _focus_window(args["title_contains"])
+            with input_lock():
+                return _focus_window(args["title_contains"])
         else:
             raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:

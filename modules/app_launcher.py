@@ -34,6 +34,7 @@ from pathlib import Path
 
 from mcp.types import Tool, TextContent
 from .tool_errors import ToolFailure, tool_failure
+from .input_guard import input_lock, check_target, foreground_title, TARGET_WINDOW_SCHEMA
 
 CONFIG_PATH = Path(__file__).parent.parent / "data" / "app_config.json"
 
@@ -98,6 +99,7 @@ def get_tools() -> list[Tool]:
              ),
              inputSchema={"type": "object", "properties": {
                  "text": {"type": "string"},
+                 "target_window": TARGET_WINDOW_SCHEMA,
              }, "required": ["text"]}),
 
         # 스니펫
@@ -144,7 +146,7 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "clip_set":
             return _clip_set(args["text"])
         elif name == "clip_paste_at":
-            return _clip_paste(args["text"])
+            return _clip_paste(args["text"], args.get("target_window"))
         elif name == "clip_snippet_add":
             cfg = _load_config()
             cfg["snippets"][args["key"]] = args["text"]
@@ -266,14 +268,17 @@ def _clip_set(text: str) -> list:
         raise ToolFailure("pyperclip 패키지가 필요합니다.")
 
 
-def _clip_paste(text: str) -> list:
+def _clip_paste(text: str, target_window=None) -> list:
     try:
         import pyperclip
         import pyautogui
         import time
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        pyautogui.hotkey('ctrl', 'v')
-        return [TextContent(type="text", text=f"{len(text)}자를 현재 활성 창에 붙여넣었습니다.")]
+        with input_lock():
+            fg = check_target(target_window)
+            pyperclip.copy(text)
+            time.sleep(0.1)
+            pyautogui.hotkey('ctrl', 'v')
+        return [TextContent(type="text", text=(
+            f"{len(text)}자 붙여넣기 전송 — unverified. 맨 앞 창: '{fg}'"))]
     except ImportError:
         raise ToolFailure("pyperclip과 pyautogui가 필요합니다.")
