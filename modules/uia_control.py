@@ -30,6 +30,7 @@ cc_* 도구와의 차이:
 
 import json
 from mcp.types import Tool, TextContent
+from .tool_errors import ToolFailure, tool_failure
 
 # 지연 import — uiautomation 미설치 환경에서도 K-Personal MCP 자체는 살아남게.
 _uia = None
@@ -218,7 +219,7 @@ async def handle_tool(name: str, args: dict) -> list:
     """도구 호출 디스패치."""
     auto = _ensure_uia()
     if auto is None:
-        return [TextContent(type="text", text=f"오류: {_uia_import_error}")]
+        raise ToolFailure(f"오류: {_uia_import_error}")
 
     try:
         if name == "ui_dump_tree":
@@ -240,12 +241,9 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "ui_list_windows":
             return _list_windows(auto, args)
         else:
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"UIA 오류: {type(e).__name__}: {e}",
-        )]
+        raise tool_failure(e, f"UIA 오류: {type(e).__name__}: {e}")
 
 
 # ─── 내부 헬퍼 ───
@@ -314,7 +312,7 @@ def _dump_tree(auto, args) -> list:
 
     root = _resolve_window(auto, title)
     if root is None:
-        return [TextContent(type="text", text=f"창을 찾을 수 없습니다: '{title}'")]
+        raise ToolFailure(f"창을 찾을 수 없습니다: '{title}'")
 
     lines = []
     nodes_visited = [0]
@@ -371,7 +369,7 @@ def _find(auto, args) -> list:
 
     root = _resolve_window(auto, title)
     if root is None:
-        return [TextContent(type="text", text=f"창을 찾을 수 없습니다: '{title}'")]
+        raise ToolFailure(f"창을 찾을 수 없습니다: '{title}'")
 
     matches = []
 
@@ -450,13 +448,13 @@ def _resolve_control(auto, args):
 def _click(auto, args, by: str) -> list:
     """이름 또는 id 로 클릭. InvokePattern → SelectionItemPattern → TogglePattern 순 시도."""
     if by == "name" and not args.get("name"):
-        return [TextContent(type="text", text="name 필수.")]
+        raise ToolFailure("name 필수.")
     if by == "id" and not args.get("automation_id"):
-        return [TextContent(type="text", text="automation_id 필수.")]
+        raise ToolFailure("automation_id 필수.")
 
     ctrl, err = _resolve_control(auto, args)
     if err:
-        return [TextContent(type="text", text=err)]
+        raise ToolFailure(err)
 
     info_before = _node_summary(ctrl, auto)
     method_used = None
@@ -501,10 +499,7 @@ def _click(auto, args, by: str) -> list:
             pass
 
     if method_used is None:
-        return [TextContent(
-            type="text",
-            text=f"컨트롤은 찾았지만 클릭 가능한 패턴이 없습니다: {info_before['role']} \"{info_before['name']}\"",
-        )]
+        raise ToolFailure(f"컨트롤은 찾았지만 클릭 가능한 패턴이 없습니다: {info_before['role']} \"{info_before['name']}\"")
 
     return [TextContent(
         type="text",
@@ -520,7 +515,7 @@ def _set_text(auto, args) -> list:
     text = args.get("text", "")
     ctrl, err = _resolve_control(auto, args)
     if err:
-        return [TextContent(type="text", text=err)]
+        raise ToolFailure(err)
 
     info = _node_summary(ctrl, auto)
 
@@ -529,27 +524,38 @@ def _set_text(auto, args) -> list:
         vp = ctrl.GetPattern(auto.PatternId.ValuePatternId)
         if vp and not vp.IsReadOnly:
             vp.SetValue(text)
+            try:
+                actual = vp.Value
+            except Exception:
+                actual = None
+            if actual is not None and actual != text:
+                raise ToolFailure(
+                    f"SetValue 후 값이 다릅니다: {info['role']} \"{info['name']}\" "
+                    f"요청 length={len(text)}, 실제 length={len(actual)}"
+                )
+            verified = "verified" if actual is not None else "unverified(readback 불가)"
             return [TextContent(
                 type="text",
-                text=f"✓ SetValue → {info['role']} \"{info['name']}\" length={len(text)}",
+                text=f"✓ SetValue → {info['role']} \"{info['name']}\" length={len(text)} {verified}",
             )]
-    except Exception as e:
+    except ToolFailure:
+        raise
+    except Exception:
         pass
 
-    return [TextContent(
-        type="text",
-        text=(
+    raise ToolFailure(
+        (
             f"ValuePattern 미지원/읽기전용 컨트롤입니다: {info['role']} \"{info['name']}\". "
             f"입력이 필요하면 ui_focus_control 후 cc_keyboard_type 사용을 고려하세요 "
             f"(이 경우 K님 키보드 점유)."
-        ),
-    )]
+        )
+    )
 
 
 def _get_text(auto, args) -> list:
     ctrl, err = _resolve_control(auto, args)
     if err:
-        return [TextContent(type="text", text=err)]
+        raise ToolFailure(err)
     info = _node_summary(ctrl, auto)
     parts = [f"{info['role']} \"{info['name']}\""]
     if "value" in info:
@@ -562,7 +568,7 @@ def _get_text(auto, args) -> list:
 def _focus_control(auto, args) -> list:
     ctrl, err = _resolve_control(auto, args)
     if err:
-        return [TextContent(type="text", text=err)]
+        raise ToolFailure(err)
     try:
         ctrl.SetFocus()
         info = _node_summary(ctrl, auto)
@@ -571,28 +577,25 @@ def _focus_control(auto, args) -> list:
             text=f"✓ Focus → {info['role']} \"{info['name']}\"",
         )]
     except Exception as e:
-        return [TextContent(type="text", text=f"포커스 실패: {e}")]
+        raise tool_failure(e, f"포커스 실패: {e}")
 
 
 def _invoke(auto, args) -> list:
     ctrl, err = _resolve_control(auto, args)
     if err:
-        return [TextContent(type="text", text=err)]
+        raise ToolFailure(err)
     info = _node_summary(ctrl, auto)
     try:
         ip = ctrl.GetPattern(auto.PatternId.InvokePatternId)
         if ip is None:
-            return [TextContent(
-                type="text",
-                text=f"InvokePattern 미지원: {info['role']} \"{info['name']}\"",
-            )]
+            raise ToolFailure(f"InvokePattern 미지원: {info['role']} \"{info['name']}\"")
         ip.Invoke()
         return [TextContent(
             type="text",
             text=f"✓ Invoke → {info['role']} \"{info['name']}\"",
         )]
     except Exception as e:
-        return [TextContent(type="text", text=f"Invoke 실패: {e}")]
+        raise tool_failure(e, f"Invoke 실패: {e}")
 
 
 def _list_windows(auto, args) -> list:
@@ -613,7 +616,7 @@ def _list_windows(auto, args) -> list:
             except Exception:
                 continue
     except Exception as e:
-        return [TextContent(type="text", text=f"창 열거 실패: {e}")]
+        raise tool_failure(e, f"창 열거 실패: {e}")
     if not rows:
         return [TextContent(type="text", text="창이 없습니다.")]
     return [TextContent(type="text", text="최상위 창:\n" + "\n".join(rows))]

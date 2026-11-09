@@ -51,6 +51,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from mcp.types import Tool, TextContent
+from .tool_errors import ToolFailure, tool_failure
 
 DB_PATH = Path(__file__).parent.parent / "data" / "personal.db"
 
@@ -300,9 +301,9 @@ async def handle_tool(name: str, args: dict) -> list:
             return _skill_import(args["name"], args["content"],
                                  args.get("source_url", ""), bool(args.get("approved", False)))
         else:
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
-        return [TextContent(type="text", text=f"오류 발생: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"오류 발생: {type(e).__name__}: {e}")
     finally:
         try:
             conn.close()
@@ -341,7 +342,7 @@ def _todo_done(conn, id_):
     conn.commit()
     if c.rowcount:
         return [TextContent(type="text", text=f"할 일 #{id_} 완료 처리 됐어요!")]
-    return [TextContent(type="text", text=f"ID {id_}을(를) 찾을 수 없습니다.")]
+    raise ToolFailure(f"ID {id_}을(를) 찾을 수 없습니다.")
 
 
 def _todo_delete(conn, id_):
@@ -350,7 +351,7 @@ def _todo_delete(conn, id_):
     conn.commit()
     if c.rowcount:
         return [TextContent(type="text", text=f"할 일 #{id_} 삭제 완료.")]
-    return [TextContent(type="text", text=f"ID {id_}을(를) 찾을 수 없습니다.")]
+    raise ToolFailure(f"ID {id_}을(를) 찾을 수 없습니다.")
 
 
 # ---------- 메모 ----------
@@ -399,7 +400,7 @@ def _note_delete(conn, id_):
     conn.commit()
     if c.rowcount:
         return [TextContent(type="text", text=f"메모 #{id_} 삭제 완료.")]
-    return [TextContent(type="text", text=f"ID {id_}을(를) 찾을 수 없습니다.")]
+    raise ToolFailure(f"ID {id_}을(를) 찾을 수 없습니다.")
 
 
 # ---------- 습관 ----------
@@ -544,7 +545,7 @@ def _convo_search(query: str, limit: int, rebuild: bool):
         return [TextContent(type="text", text="검색어가 비어 있습니다.")]
     limit = max(1, min(limit, 50))
     if not KDA_DB_PATH.exists():
-        return [TextContent(type="text", text=f"conversations.db 를 찾을 수 없습니다: {KDA_DB_PATH}")]
+        raise ToolFailure(f"conversations.db 를 찾을 수 없습니다: {KDA_DB_PATH}")
 
     conn = None
     mode = "fts"
@@ -603,7 +604,7 @@ def _convo_search(query: str, limit: int, rebuild: bool):
                 lines.append(f"    {snip}")
             return [TextContent(type="text", text="\n".join(lines))]
         except Exception as e2:
-            return [TextContent(type="text", text=f"대화 검색 실패: {type(e).__name__}: {e} / ro: {e2}")]
+            raise ToolFailure(f"대화 검색 실패: {type(e).__name__}: {e} / ro: {e2}")
     finally:
         if conn is not None:
             try:
@@ -619,18 +620,18 @@ def _memory_write(name: str, content: str, mode: str):
     if name.lower().endswith(".md"):
         name = name[:-3]
     if not _MEMORY_NAME_RE.match(name):
-        return [TextContent(type="text", text=(
-            f"허용되지 않는 파일명: '{name}'. 영문/숫자/_/- 만 사용 가능 (경로 분리자·점 불가)."))]
+        raise ToolFailure(
+            f"허용되지 않는 파일명: '{name}'. 영문/숫자/_/- 만 사용 가능 (경로 분리자·점 불가).")
     if mode not in ("append", "overwrite"):
         mode = "append"
     if not (content or "").strip():
-        return [TextContent(type="text", text="content 가 비어 있습니다.")]
+        raise ToolFailure("content 가 비어 있습니다.")
 
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     target = (MEMORY_DIR / f"{name}.md").resolve()
     # defense-in-depth: regex 가 traversal 을 이미 차단하지만 부모 일치까지 검사.
     if target.parent != MEMORY_DIR.resolve():
-        return [TextContent(type="text", text="경로 검증 실패 — 메모리 디렉토리 밖 쓰기 차단.")]
+        raise ToolFailure("경로 검증 실패 — 메모리 디렉토리 밖 쓰기 차단.")
 
     existed = target.exists()
     backup_note = ""
@@ -641,7 +642,7 @@ def _memory_write(name: str, content: str, mode: str):
             shutil.copy2(target, bak)
             backup_note = f" (이전 내용 백업: {bak.name})"
         except Exception as e:
-            return [TextContent(type="text", text=f"백업 실패로 overwrite 중단: {e}")]
+            raise tool_failure(e, f"백업 실패로 overwrite 중단: {e}")
 
     if mode == "append" and existed:
         with open(target, "a", encoding="utf-8") as f:
@@ -685,11 +686,11 @@ def _advance(dt: datetime, recur: str) -> datetime:
 def _schedule_add(conn, title, next_run, recur, action):
     recur = (recur or "none").strip().lower()
     if recur not in _RECUR_OK:
-        return [TextContent(type="text", text=f"recur 는 {_RECUR_OK} 중 하나여야 합니다.")]
+        raise ToolFailure(f"recur 는 {_RECUR_OK} 중 하나여야 합니다.")
     dt = _parse_iso(next_run)
     if dt is None:
-        return [TextContent(type="text", text=(
-            f"next_run 시각 형식 오류: '{next_run}'. ISO 형식 사용 (예: 2026-06-07T09:00)."))]
+        raise ToolFailure(
+            f"next_run 시각 형식 오류: '{next_run}'. ISO 형식 사용 (예: 2026-06-07T09:00).")
     c = conn.cursor()
     c.execute("INSERT INTO schedules (title, action, next_run, recur, enabled) VALUES (?,?,?,?,1)",
               (title, action or "", dt.strftime("%Y-%m-%dT%H:%M:%S"), recur))
@@ -728,7 +729,7 @@ def _schedule_due(conn):
 def _schedule_done(conn, id_):
     r = conn.execute("SELECT * FROM schedules WHERE id=?", (id_,)).fetchone()
     if not r:
-        return [TextContent(type="text", text=f"일정 #{id_} 없음.")]
+        raise ToolFailure(f"일정 #{id_} 없음.")
     now = datetime.now()
     c = conn.cursor()
     if r["recur"] != "none":
@@ -754,7 +755,7 @@ def _schedule_delete(conn, id_):
     conn.commit()
     if c.rowcount:
         return [TextContent(type="text", text=f"일정 #{id_} 삭제 완료.")]
-    return [TextContent(type="text", text=f"일정 #{id_} 없음.")]
+    raise ToolFailure(f"일정 #{id_} 없음.")
 
 
 # ---------- 스킬 레지스트리 import + 5겹 검증 (X-9) ----------
@@ -894,12 +895,12 @@ def _skill_import(name: str, content: str, source_url: str, approved: bool):
     if name.startswith("skill_"):
         name = name[len("skill_"):]
     if not _MEMORY_NAME_RE.match(name):
-        return [TextContent(type="text", text=f"허용되지 않는 스킬 이름: '{name}' (영문/숫자/_/- 만).")]
+        raise ToolFailure(f"허용되지 않는 스킬 이름: '{name}' (영문/숫자/_/- 만).")
 
     verdict, blocks, warns, denied, sha = _scan_report(content)
     if verdict == "BLOCK":
-        return [TextContent(type="text", text=(
-            "BLOCK 판정으로 설치 거부.\n" + "\n".join(f"- {b}" for b in blocks)))]
+        raise ToolFailure(
+            "BLOCK 판정으로 설치 거부.\n" + "\n".join(f"- {b}" for b in blocks))
     if not approved:
         return [TextContent(type="text", text=(
             f"검증={verdict} 이지만 approved=false 라 설치 보류. "
@@ -908,7 +909,7 @@ def _skill_import(name: str, content: str, source_url: str, approved: bool):
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     target = (MEMORY_DIR / f"skill_{name}.md").resolve()
     if target.parent != MEMORY_DIR.resolve():
-        return [TextContent(type="text", text="경로 검증 실패 — 설치 차단.")]
+        raise ToolFailure("경로 검증 실패 — 설치 차단.")
 
     change_note = ""
     if target.exists():

@@ -40,6 +40,7 @@ sys.path.insert(0, str(BASE_DIR))
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent, ImageContent
+from modules.tool_errors import ToolFailure, tool_failure
 
 # 6개 모듈 import (Phase 13: uia_control, web_automation 추가)
 from modules import computer_control
@@ -176,13 +177,10 @@ async def call_tool(name: str, arguments: dict) -> list:
             except KeyError:
                 continue
             except Exception as e:
-                return [TextContent(
-                    type="text",
-                    text=f"plugin {mod.__name__} 도구 '{name}' 실행 실패: {e}",
-                )]
-        return [TextContent(type="text", text=f"등록된 plugin 중 '{name}' 핸들러 없음")]
+                raise tool_failure(e, f"plugin {mod.__name__} 도구 '{name}' 실행 실패: {e}")
+        raise ToolFailure(f"등록된 plugin 중 '{name}' 핸들러 없음")
 
-    return [TextContent(type="text", text=f"알 수 없는 도구입니다: {name}")]
+    raise ToolFailure(f"알 수 없는 도구입니다: {name}")
 
 
 # ============================================================

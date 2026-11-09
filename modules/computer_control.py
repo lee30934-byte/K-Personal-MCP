@@ -21,6 +21,7 @@
 import base64
 import io
 from mcp.types import Tool, TextContent, ImageContent
+from .tool_errors import ToolFailure, tool_failure
 
 # 안전을 위해 failsafe 활성화 (마우스를 화면 왼쪽 위 모서리로 옮기면 자동 중단)
 import pyautogui
@@ -86,7 +87,7 @@ def get_tools() -> list[Tool]:
         ),
         Tool(
             name="cc_keyboard_type",
-            description="지정한 텍스트를 키보드로 입력합니다. 한글도 가능합니다 (단, 클립보드 붙여넣기 방식이 더 안정적).",
+            description="지정한 텍스트를 현재 포커스에 키보드로 입력합니다(유니코드 직접 전송, 한글 가능). 입력 후 포커스 컨트롤 값으로 확인해 verified/unverified 를 돌려주고, 확인 실패 시 오류(isError)를 반환합니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -159,8 +160,7 @@ async def handle_tool(name: str, args: dict) -> list:
             x, y = pyautogui.position()
             return [TextContent(type="text", text=f"현재 마우스 위치: ({x}, {y})")]
         elif name == "cc_keyboard_type":
-            pyautogui.typewrite(args["text"], interval=args.get("interval", 0.02))
-            return [TextContent(type="text", text=f"{len(args['text'])}글자를 입력했습니다.")]
+            return _type_text(args["text"], float(args.get("interval", 0.02)))
         elif name == "cc_keyboard_hotkey":
             pyautogui.hotkey(*args["keys"])
             return [TextContent(type="text", text=f"단축키 {'+'.join(args['keys'])} 실행 완료.")]
@@ -172,9 +172,9 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "cc_focus_window":
             return _focus_window(args["title_contains"])
         else:
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
-        return [TextContent(type="text", text=f"오류 발생: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"오류 발생: {type(e).__name__}: {e}")
 
 
 def _screenshot(region=None) -> list:
@@ -207,7 +207,7 @@ def _list_windows() -> list:
             return [TextContent(type="text", text="열린 창이 없습니다.")]
         return [TextContent(type="text", text="열린 창 목록:\n" + "\n".join(f"- {t}" for t in windows))]
     except ImportError:
-        return [TextContent(type="text", text="pygetwindow 패키지가 필요합니다. pip install pygetwindow 후 재시작하세요.")]
+        raise ToolFailure("pygetwindow 패키지가 필요합니다. pip install pygetwindow 후 재시작하세요.")
 
 
 def _focus_window(title_contains: str) -> list:
@@ -216,7 +216,7 @@ def _focus_window(title_contains: str) -> list:
         import pygetwindow as gw
         matches = [w for w in gw.getAllWindows() if title_contains.lower() in w.title.lower() and w.title.strip()]
         if not matches:
-            return [TextContent(type="text", text=f"'{title_contains}'을(를) 포함한 창을 찾을 수 없습니다.")]
+            raise ToolFailure(f"'{title_contains}'을(를) 포함한 창을 찾을 수 없습니다.")
         win = matches[0]
         try:
             if win.isMinimized:
@@ -224,6 +224,125 @@ def _focus_window(title_contains: str) -> list:
             win.activate()
             return [TextContent(type="text", text=f"'{win.title}' 창을 활성화했습니다.")]
         except Exception as e:
-            return [TextContent(type="text", text=f"창 활성화 중 오류: {e}")]
+            raise tool_failure(e, f"창 활성화 중 오류: {e}")
     except ImportError:
-        return [TextContent(type="text", text="pygetwindow 패키지가 필요합니다.")]
+        raise ToolFailure("pygetwindow 패키지가 필요합니다.")
+
+
+# ─── 유니코드 키 입력 (한글 포함) ───────────────────────────────
+# pyautogui.typewrite 는 키보드 배열에 없는 문자(한글 등)를 조용히 건너뛰면서도
+# 성공 메시지를 돌려줬다. SendInput + KEYEVENTF_UNICODE 로 문자 자체를 보내
+# IME/배열과 무관하게 입력하고, 주입 개수와 포커스 컨트롤 값으로 결과를 확인한다.
+import ctypes
+import time
+from ctypes import wintypes
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_VK_RETURN = 0x0D
+_VK_TAB = 0x09
+_ULONG_PTR = ctypes.c_size_t
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def _key_events(ch: str) -> list:
+    """문자 1개 → (down, up) INPUT 2개. 줄바꿈/탭은 가상키로 보낸다."""
+    if ch in ("\r",):
+        return []
+    if ch == "\n":
+        vk, scan, flags = _VK_RETURN, 0, 0
+    elif ch == "\t":
+        vk, scan, flags = _VK_TAB, 0, 0
+    else:
+        vk, scan, flags = 0, ord(ch), _KEYEVENTF_UNICODE
+    down = _INPUT(type=_INPUT_KEYBOARD, u=_INPUTUNION(ki=_KEYBDINPUT(vk, scan, flags, 0, 0)))
+    up = _INPUT(type=_INPUT_KEYBOARD, u=_INPUTUNION(ki=_KEYBDINPUT(vk, scan, flags | _KEYEVENTF_KEYUP, 0, 0)))
+    return [down, up]
+
+
+def _utf16_units(text: str) -> list:
+    """BMP 밖 문자(이모지 등)는 서로게이트 쌍 2개로 나눠 보낸다."""
+    units = []
+    for ch in text:
+        cp = ord(ch)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            units.append(chr(0xD800 + (cp >> 10)))
+            units.append(chr(0xDC00 + (cp & 0x3FF)))
+        else:
+            units.append(ch)
+    return units
+
+
+def _send_unicode(text: str, interval: float) -> tuple:
+    send = ctypes.windll.user32.SendInput
+    send.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
+    send.restype = wintypes.UINT
+    expected = injected = 0
+    for unit in _utf16_units(text):
+        events = _key_events(unit)
+        if not events:
+            continue
+        arr = (_INPUT * len(events))(*events)
+        expected += len(events)
+        injected += send(len(events), arr, ctypes.sizeof(_INPUT))
+        if interval > 0:
+            time.sleep(interval)
+    return expected, injected
+
+
+def _focused_value():
+    """포커스 컨트롤의 ValuePattern 값. 읽을 수 없으면 None."""
+    try:
+        import uiautomation as auto
+        ctrl = auto.GetFocusedControl()
+        if ctrl is None:
+            return None
+        vp = ctrl.GetPattern(auto.PatternId.ValuePatternId)
+        if not vp:
+            return None
+        return vp.Value
+    except Exception:
+        return None
+
+
+def _type_text(text: str, interval: float) -> list:
+    if not isinstance(text, str) or text == "":
+        raise ToolFailure("text 가 비어 있습니다.")
+    expected, injected = _send_unicode(text, max(0.0, interval))
+    if injected != expected:
+        raise ToolFailure(
+            f"키 입력 주입 실패: {injected}/{expected} 이벤트만 전달됨 "
+            f"(관리자 권한 창이거나 입력이 차단된 상태일 수 있음)."
+        )
+    time.sleep(0.15)
+    value = _focused_value()
+    check = text.replace("\r", "").replace("\n", "")
+    if value is None:
+        status = "unverified(포커스 컨트롤 값 읽기 불가)"
+    elif check and check not in value.replace("\r", "").replace("\n", ""):
+        raise ToolFailure(
+            f"입력 확인 실패: {len(text)}글자를 보냈지만 포커스 컨트롤 값에서 찾지 못했습니다 "
+            f"(현재 값 length={len(value)}). 포커스가 다른 곳에 있을 수 있습니다."
+        )
+    else:
+        status = "verified(포커스 컨트롤 값에서 확인)"
+    return [TextContent(type="text", text=f"{len(text)}글자 입력 — {status}")]

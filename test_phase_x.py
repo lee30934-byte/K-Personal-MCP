@@ -15,6 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from modules import personal_db
+from modules.tool_errors import ToolFailure
+from mcp.types import TextContent
 
 _fail = 0
 _pass = 0
@@ -41,7 +43,12 @@ async def run():
     personal_db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     personal_db.init_db()
 
-    H = personal_db.handle_tool
+    async def H(name, args):
+        # 실패는 ToolFailure(→ MCP isError=true) 로 올라와야 한다. 표식으로 바꿔 검사한다.
+        try:
+            return await personal_db.handle_tool(name, args)
+        except ToolFailure as e:
+            return [TextContent(type="text", text="[isError] " + str(e))]
 
     # ---------- X-6: db_memory_write ----------
     r = await H("db_memory_write", {"name": "skill_excel_cleanup", "content": "# Excel 정리\n본문", "mode": "overwrite"})
@@ -57,17 +64,17 @@ async def run():
     check("X-6 overwrite 시 .bak 백업", bak.exists() and ".bak" in text_of(r))
 
     r = await H("db_memory_write", {"name": "../evil", "content": "x"})
-    check("X-6 경로 traversal 차단", "허용되지 않는" in text_of(r))
+    check("X-6 경로 traversal 차단", "[isError]" in text_of(r) and "허용되지 않는" in text_of(r))
 
     r = await H("db_memory_write", {"name": "evil/../../x", "content": "x"})
-    check("X-6 슬래시 차단", "허용되지 않는" in text_of(r))
+    check("X-6 슬래시 차단", "[isError]" in text_of(r) and "허용되지 않는" in text_of(r))
 
     # ---------- X-4: schedule ----------
     r = await H("db_schedule_add", {"title": "할일 정리", "next_run": "2020-01-01T09:00", "recur": "daily", "action": "todo 정리"})
     check("X-4 일정 등록", "일정 등록" in text_of(r), text_of(r))
 
     r = await H("db_schedule_add", {"title": "잘못된시각", "next_run": "내일아침"})
-    check("X-4 잘못된 시각 거부", "형식 오류" in text_of(r))
+    check("X-4 잘못된 시각 거부", "[isError]" in text_of(r) and "형식 오류" in text_of(r))
 
     r = await H("db_schedule_due", {})
     due_txt = text_of(r)
@@ -105,11 +112,11 @@ async def run():
 
     # import: 승인 없이는 보류
     r = await H("db_skill_import", {"name": "hello", "content": safe, "source_url": "https://x/SKILL.md", "approved": False})
-    check("X-9 승인 전 설치 보류", "보류" in text_of(r))
+    check("X-9 승인 전 설치 보류", "[isError]" not in text_of(r) and "보류" in text_of(r))
 
     # import: BLOCK 은 승인해도 거부
     r = await H("db_skill_import", {"name": "evil", "content": danger, "source_url": "https://x", "approved": True})
-    check("X-9 BLOCK 은 승인해도 거부", "거부" in text_of(r))
+    check("X-9 BLOCK 은 승인해도 거부", "[isError]" in text_of(r) and "거부" in text_of(r))
 
     # import: 승인 시 설치 + provenance + 위험권한 제거
     r = await H("db_skill_import", {"name": "w", "content": warn, "source_url": "https://reg/SKILL.md", "approved": True})

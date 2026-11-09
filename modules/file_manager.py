@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from mcp.types import Tool, TextContent
+from .tool_errors import ToolFailure, tool_failure
 
 
 # 안전을 위해 민감한 시스템 폴더는 건드리지 않도록 블랙리스트
@@ -297,15 +298,15 @@ async def handle_tool(name: str, args: dict) -> list:
         elif name == "fm_operation_log":
             return _operation_log(args.get("limit", 20))
         else:
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
-        return [TextContent(type="text", text=f"오류 발생: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"오류 발생: {type(e).__name__}: {e}")
 
 
 def _list_directory(path: str, show_hidden: bool) -> list:
     p = Path(path)
     if not p.exists():
-        return [TextContent(type="text", text=f"경로를 찾을 수 없습니다: {path}")]
+        raise ToolFailure(f"경로를 찾을 수 없습니다: {path}")
     if not p.is_dir():
         return [TextContent(type="text", text=f"폴더가 아닙니다: {path}")]
 
@@ -324,7 +325,7 @@ def _list_directory(path: str, show_hidden: bool) -> list:
 def _search_files(root: str, pattern: str, max_results: int) -> list:
     p = Path(root)
     if not p.exists():
-        return [TextContent(type="text", text=f"경로를 찾을 수 없습니다: {root}")]
+        raise ToolFailure(f"경로를 찾을 수 없습니다: {root}")
 
     matches = []
     for match in p.rglob(pattern):
@@ -341,7 +342,7 @@ def _search_files(root: str, pattern: str, max_results: int) -> list:
 def _recent_files(path: str, days: int, max_results: int) -> list:
     p = Path(path)
     if not p.exists():
-        return [TextContent(type="text", text=f"경로를 찾을 수 없습니다: {path}")]
+        raise ToolFailure(f"경로를 찾을 수 없습니다: {path}")
 
     cutoff = time.time() - (days * 86400)
     recent = []
@@ -370,7 +371,7 @@ def _recent_files(path: str, days: int, max_results: int) -> list:
 def _file_info(path: str) -> list:
     p = Path(path)
     if not p.exists():
-        return [TextContent(type="text", text=f"경로를 찾을 수 없습니다: {path}")]
+        raise ToolFailure(f"경로를 찾을 수 없습니다: {path}")
     st = p.stat()
     info = [
         f"경로: {p.absolute()}",
@@ -385,10 +386,10 @@ def _file_info(path: str) -> list:
 def _move_file(src: str, dst: str) -> list:
     if _is_protected(src) or _is_protected(dst):
         _log_operation("move", src, dst, success=False, error="보호된 시스템 경로")
-        return [TextContent(type="text", text="보호된 시스템 경로입니다. 이동이 거부되었습니다.")]
+        raise ToolFailure("보호된 시스템 경로입니다. 이동이 거부되었습니다.")
     if not Path(src).exists():
         _log_operation("move", src, dst, success=False, error="원본 파일 없음")
-        return [TextContent(type="text", text=f"원본 파일 없음: {src}")]
+        raise ToolFailure(f"원본 파일 없음: {src}")
 
     backup_path = None
     backup_msg = ""
@@ -410,10 +411,10 @@ def _move_file(src: str, dst: str) -> list:
 def _copy_file(src: str, dst: str) -> list:
     if _is_protected(dst):
         _log_operation("copy", src, dst, success=False, error="보호된 시스템 경로")
-        return [TextContent(type="text", text="보호된 시스템 경로로 복사할 수 없습니다.")]
+        raise ToolFailure("보호된 시스템 경로로 복사할 수 없습니다.")
     if not Path(src).exists():
         _log_operation("copy", src, dst, success=False, error="원본 파일 없음")
-        return [TextContent(type="text", text=f"원본 파일 없음: {src}")]
+        raise ToolFailure(f"원본 파일 없음: {src}")
 
     backup_path = None
     backup_msg = ""
@@ -454,7 +455,7 @@ def _organize_folder(path: str, dry_run: bool) -> list:
     if not p.exists() or not p.is_dir():
         return [TextContent(type="text", text=f"유효한 폴더가 아닙니다: {path}")]
     if _is_protected(path):
-        return [TextContent(type="text", text="보호된 시스템 폴더는 정리할 수 없습니다.")]
+        raise ToolFailure("보호된 시스템 폴더는 정리할 수 없습니다.")
 
     plan = []  # (src, category)
     for f in p.iterdir():
@@ -568,7 +569,7 @@ def _restore_file(backup_path: str, restore_to: str = None) -> list:
     """백업에서 파일 복구."""
     bp = Path(backup_path)
     if not bp.exists():
-        return [TextContent(type="text", text=f"백업 파일을 찾을 수 없습니다: {backup_path}")]
+        raise ToolFailure(f"백업 파일을 찾을 수 없습니다: {backup_path}")
 
     # 메타 정보에서 원본 경로 가져오기
     meta_path = bp.with_suffix(bp.suffix + ".meta")
@@ -586,10 +587,10 @@ def _restore_file(backup_path: str, restore_to: str = None) -> list:
     elif original_path:
         target = Path(original_path)
     else:
-        return [TextContent(type="text", text="복구 위치를 지정해주세요. 원본 경로 정보가 없습니다.")]
+        raise ToolFailure("복구 위치를 지정해주세요. 원본 경로 정보가 없습니다.")
 
     if _is_protected(str(target)):
-        return [TextContent(type="text", text="보호된 시스템 경로로 복구할 수 없습니다.")]
+        raise ToolFailure("보호된 시스템 경로로 복구할 수 없습니다.")
 
     # 복구 전 기존 파일 백업
     backup_msg = ""
@@ -640,7 +641,7 @@ def _operation_log(limit: int = 20) -> list:
             except Exception:
                 continue
     except Exception as e:
-        return [TextContent(type="text", text=f"로그 읽기 오류: {e}")]
+        raise tool_failure(e, f"로그 읽기 오류: {e}")
 
     if not lines:
         return [TextContent(type="text", text="작업 로그가 없습니다.")]

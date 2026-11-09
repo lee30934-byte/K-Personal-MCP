@@ -33,6 +33,7 @@ import webbrowser
 from pathlib import Path
 
 from mcp.types import Tool, TextContent
+from .tool_errors import ToolFailure, tool_failure
 
 CONFIG_PATH = Path(__file__).parent.parent / "data" / "app_config.json"
 
@@ -153,7 +154,7 @@ async def handle_tool(name: str, args: dict) -> list:
             cfg = _load_config()
             snippet = cfg["snippets"].get(args["key"])
             if not snippet:
-                return [TextContent(type="text", text=f"스니펫 '{args['key']}'를 찾을 수 없습니다.")]
+                raise ToolFailure(f"스니펫 '{args['key']}'를 찾을 수 없습니다.")
             import pyperclip
             pyperclip.copy(snippet)
             return [TextContent(type="text", text=f"스니펫 '{args['key']}'를 클립보드에 복사했습니다.")]
@@ -164,9 +165,9 @@ async def handle_tool(name: str, args: dict) -> list:
             lines = [f"  {k}: {v[:40]}..." if len(v) > 40 else f"  {k}: {v}" for k, v in cfg["snippets"].items()]
             return [TextContent(type="text", text="저장된 스니펫:\n" + "\n".join(lines))]
         else:
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
-        return [TextContent(type="text", text=f"오류 발생: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"오류 발생: {type(e).__name__}: {e}")
 
 
 def _launch(target: str) -> list:
@@ -181,7 +182,7 @@ def _launch(target: str) -> list:
             subprocess.Popen(target, shell=True)
         return [TextContent(type="text", text=f"실행: {target}")]
     except Exception as e:
-        return [TextContent(type="text", text=f"실행 실패: {e}")]
+        raise tool_failure(e, f"실행 실패: {e}")
 
 
 def _kill(process_name: str) -> list:
@@ -194,9 +195,9 @@ def _kill(process_name: str) -> list:
         )
         if result.returncode == 0:
             return [TextContent(type="text", text=f"{process_name} 종료 완료.")]
-        return [TextContent(type="text", text=f"종료 실패: {result.stderr or result.stdout}")]
+        raise ToolFailure(f"종료 실패: {result.stderr or result.stdout}")
     except Exception as e:
-        return [TextContent(type="text", text=f"오류: {e}")]
+        raise tool_failure(e, f"오류: {e}")
 
 
 def _list_running(limit: int) -> list:
@@ -214,7 +215,7 @@ def _list_running(limit: int) -> list:
         lines = [f"  {n} (PID {pid}) - {mem:.0f} MB" for mem, n, pid in procs]
         return [TextContent(type="text", text=f"실행 중 프로세스 (메모리 순, 상위 {limit}):\n" + "\n".join(lines))]
     except ImportError:
-        return [TextContent(type="text", text="psutil 패키지가 필요합니다. pip install psutil")]
+        raise ToolFailure("psutil 패키지가 필요합니다. pip install psutil")
 
 
 def _launch_preset(name: str, apps: list | None) -> list:
@@ -227,7 +228,7 @@ def _launch_preset(name: str, apps: list | None) -> list:
 
     preset = cfg["presets"].get(name)
     if not preset:
-        return [TextContent(type="text", text=f"프리셋 '{name}'이 없습니다. apps 파라미터와 함께 다시 호출해 등록하세요.")]
+        raise ToolFailure(f"프리셋 '{name}'이 없습니다. apps 파라미터와 함께 다시 호출해 등록하세요.")
 
     results = []
     for app in preset:
@@ -253,7 +254,7 @@ def _clip_get() -> list:
         preview = text[:500] + ("..." if len(text) > 500 else "")
         return [TextContent(type="text", text=f"클립보드 내용 ({len(text)}자):\n{preview}")]
     except ImportError:
-        return [TextContent(type="text", text="pyperclip 패키지가 필요합니다.")]
+        raise ToolFailure("pyperclip 패키지가 필요합니다.")
 
 
 def _clip_set(text: str) -> list:
@@ -262,7 +263,7 @@ def _clip_set(text: str) -> list:
         pyperclip.copy(text)
         return [TextContent(type="text", text=f"클립보드에 {len(text)}자 설정 완료.")]
     except ImportError:
-        return [TextContent(type="text", text="pyperclip 패키지가 필요합니다.")]
+        raise ToolFailure("pyperclip 패키지가 필요합니다.")
 
 
 def _clip_paste(text: str) -> list:
@@ -275,4 +276,4 @@ def _clip_paste(text: str) -> list:
         pyautogui.hotkey('ctrl', 'v')
         return [TextContent(type="text", text=f"{len(text)}자를 현재 활성 창에 붙여넣었습니다.")]
     except ImportError:
-        return [TextContent(type="text", text="pyperclip과 pyautogui가 필요합니다.")]
+        raise ToolFailure("pyperclip과 pyautogui가 필요합니다.")

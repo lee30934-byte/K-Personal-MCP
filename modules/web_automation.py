@@ -30,6 +30,7 @@ import asyncio
 import base64
 import json
 from mcp.types import Tool, TextContent, ImageContent
+from .tool_errors import ToolFailure, tool_failure
 
 # 지연 import — playwright 없는 환경에서도 K-Personal MCP 자체는 살아남게.
 _pw = None
@@ -228,12 +229,9 @@ async def handle_tool(name: str, args: dict) -> list:
                 return await _url(args)
             if name == "web_close":
                 return await _close(args)
-            return [TextContent(type="text", text=f"알 수 없는 도구: {name}")]
+            raise ToolFailure(f"알 수 없는 도구: {name}")
         except Exception as e:
-            return [TextContent(
-                type="text",
-                text=f"web 자동화 오류: {type(e).__name__}: {e}",
-            )]
+            raise tool_failure(e, f"web 자동화 오류: {type(e).__name__}: {e}")
 
 
 # ─── 내부 헬퍼 ───
@@ -241,7 +239,7 @@ async def handle_tool(name: str, args: dict) -> list:
 async def _open(args) -> list:
     page = await _ensure_pw()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
 
     url = args["url"]
     wait_until = args.get("wait_until", "domcontentloaded")
@@ -298,7 +296,7 @@ async def _snapshot_text(page, max_chars: int) -> str:
 async def _snapshot(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     max_chars = int(args.get("max_chars", 8000))
     text = await _snapshot_text(page, max_chars)
     return [TextContent(type="text", text=text)]
@@ -322,15 +320,15 @@ async def _resolve_locator(page, args):
 async def _click(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     loc = await _resolve_locator(page, args)
     if loc is None:
-        return [TextContent(type="text", text="selector / role / name 중 하나 필수.")]
+        raise ToolFailure("selector / role / name 중 하나 필수.")
     timeout = int(args.get("timeout_ms", 5000))
     try:
         await loc.click(timeout=timeout)
     except Exception as e:
-        return [TextContent(type="text", text=f"클릭 실패: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"클릭 실패: {type(e).__name__}: {e}")
     snap = await _snapshot_text(page, max_chars=2000)
     return [TextContent(type="text", text=f"✓ click 성공\n\n{snap}")]
 
@@ -338,36 +336,36 @@ async def _click(args) -> list:
 async def _fill(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     loc = await _resolve_locator(page, args)
     if loc is None:
-        return [TextContent(type="text", text="selector / role / name 중 하나 필수.")]
+        raise ToolFailure("selector / role / name 중 하나 필수.")
     text = args.get("text", "")
     timeout = int(args.get("timeout_ms", 5000))
     try:
         await loc.fill(text, timeout=timeout)
     except Exception as e:
-        return [TextContent(type="text", text=f"fill 실패: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"fill 실패: {type(e).__name__}: {e}")
     return [TextContent(type="text", text=f"✓ fill length={len(text)}")]
 
 
 async def _get_text(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     sel = args["selector"]
     try:
         el = page.locator(sel).first
         text = await el.text_content(timeout=5000)
     except Exception as e:
-        return [TextContent(type="text", text=f"text 조회 실패: {e}")]
+        raise tool_failure(e, f"text 조회 실패: {e}")
     return [TextContent(type="text", text=text or "")]
 
 
 async def _screenshot(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     full_page = bool(args.get("full_page", False))
     sel = args.get("selector")
     try:
@@ -376,7 +374,7 @@ async def _screenshot(args) -> list:
         else:
             buf = await page.screenshot(full_page=full_page)
     except Exception as e:
-        return [TextContent(type="text", text=f"screenshot 실패: {e}")]
+        raise tool_failure(e, f"screenshot 실패: {e}")
     b64 = base64.b64encode(buf).decode("ascii")
     return [
         TextContent(type="text", text=f"page screenshot ({len(buf)} bytes)"),
@@ -387,12 +385,12 @@ async def _screenshot(args) -> list:
 async def _evaluate(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     expr = args["expression"]
     try:
         result = await page.evaluate(expr)
     except Exception as e:
-        return [TextContent(type="text", text=f"evaluate 실패: {type(e).__name__}: {e}")]
+        raise tool_failure(e, f"evaluate 실패: {type(e).__name__}: {e}")
     try:
         text = json.dumps(result, ensure_ascii=False, default=str)
     except Exception:
@@ -405,7 +403,7 @@ async def _evaluate(args) -> list:
 async def _url(args) -> list:
     page = await _ensure_page_alive()
     if page is None:
-        return [TextContent(type="text", text=f"오류: {_pw_import_error}")]
+        raise ToolFailure(f"오류: {_pw_import_error}")
     return [TextContent(type="text", text=page.url)]
 
 
