@@ -10,6 +10,7 @@
   cc_screenshot_region  - 특정 영역 캡처
   cc_mouse_move         - 마우스 이동
   cc_mouse_click        - 마우스 클릭
+  cc_mouse_drag         - 버튼을 누른 채 끌어 놓기 (항상 버튼을 놓음)
   cc_mouse_position     - 현재 마우스 위치 확인
   cc_keyboard_type      - 텍스트 입력
   cc_keyboard_hotkey    - 단축키 입력 (예: ctrl+c)
@@ -90,6 +91,29 @@ def get_tools() -> list[Tool]:
                     "clicks": {"type": "integer", "description": "클릭 횟수", "default": 1},
                     "target_window": TARGET_WINDOW_SCHEMA,
                 },
+            },
+        ),
+        Tool(
+            name="cc_mouse_drag",
+            description=(
+                "마우스 버튼을 누른 채 시작 좌표에서 끝 좌표로 끌어 놓습니다(파일 끌어 놓기, 슬라이더, 창 이동 등). "
+                "좌표가 화면 밖이거나 대상 창이 맨 앞이 아니면 입력하지 않고 오류를 돌려줍니다. "
+                "중간에 실패해도 버튼은 항상 놓습니다. 끌어 놓은 효과는 화면/UIA 로 확인해야 합니다(unverified)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "from_x": {"type": "integer", "description": "시작 X 좌표"},
+                    "from_y": {"type": "integer", "description": "시작 Y 좌표"},
+                    "to_x": {"type": "integer", "description": "끝 X 좌표"},
+                    "to_y": {"type": "integer", "description": "끝 Y 좌표"},
+                    "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
+                    "duration": {"type": "number", "description": "이동 시간(초), 0.2~10, 기본 0.8", "default": 0.8},
+                    "hold_before": {"type": "number", "description": "누른 뒤 움직이기 전 대기(초), 0~3, 기본 0.3", "default": 0.3},
+                    "hold_after": {"type": "number", "description": "도착 후 놓기 전 대기(초), 0~3, 기본 0.5", "default": 0.5},
+                    "target_window": TARGET_WINDOW_SCHEMA,
+                },
+                "required": ["from_x", "from_y", "to_x", "to_y"],
             },
         ),
         Tool(
@@ -177,6 +201,8 @@ async def handle_tool(name: str, args: dict) -> list:
             return [TextContent(type="text", text=(
                 f"{button} 버튼 {clicks}번 클릭 — unverified(클릭 효과는 화면/UIA 로 확인 필요). "
                 f"맨 앞 창: '{before}' → '{after}'"))]
+        elif name == "cc_mouse_drag":
+            return _drag(args)
         elif name == "cc_mouse_position":
             x, y = pyautogui.position()
             return [TextContent(type="text", text=f"현재 마우스 위치: ({x}, {y})")]
@@ -205,6 +231,50 @@ async def handle_tool(name: str, args: dict) -> list:
             raise ToolFailure(f"알 수 없는 도구: {name}")
     except Exception as e:
         raise tool_failure(e, f"오류 발생: {type(e).__name__}: {e}")
+
+
+def _clamp(value, default: float, low: float, high: float) -> float:
+    try:
+        v = float(default if value is None else value)
+    except (TypeError, ValueError):
+        raise ToolFailure(f"숫자가 아닌 시간 값: {value!r}")
+    return min(max(v, low), high)
+
+
+def _drag(args: dict) -> list:
+    """버튼을 누른 채 끌어 놓기. 검증 실패면 아무 입력도 하지 않는다. 누른 뒤에는 항상 놓는다."""
+    try:
+        x0, y0, x1, y1 = (int(args[k]) for k in ("from_x", "from_y", "to_x", "to_y"))
+    except (KeyError, TypeError, ValueError):
+        raise ToolFailure("from_x, from_y, to_x, to_y 정수 좌표가 모두 필요합니다. 입력하지 않았습니다.")
+    button = args.get("button", "left")
+    if button not in ("left", "right"):
+        raise ToolFailure(f"지원하지 않는 버튼: {button!r}. 입력하지 않았습니다.")
+    for px, py in ((x0, y0), (x1, y1)):
+        if not pyautogui.onScreen(px, py):
+            w, h = pyautogui.size()
+            raise ToolFailure(f"좌표 ({px}, {py}) 가 화면({w}x{h}) 밖입니다. 입력하지 않았습니다.")
+    duration = _clamp(args.get("duration"), 0.8, 0.2, 10.0)
+    hold_before = _clamp(args.get("hold_before"), 0.3, 0.0, 3.0)
+    hold_after = _clamp(args.get("hold_after"), 0.5, 0.0, 3.0)
+    with input_lock():
+        before = check_target(args.get("target_window"))
+        pyautogui.moveTo(x0, y0, duration=0.2)
+        pyautogui.mouseDown(button=button)
+        try:
+            time.sleep(hold_before)
+            # 끌기 판정 임계값을 넘기도록 작은 첫 이동 후 목표까지 연속 이동.
+            pyautogui.moveTo(x0 + (4 if x1 >= x0 else -4), y0 + (4 if y1 >= y0 else -4), duration=0.1)
+            pyautogui.moveTo(x1, y1, duration=duration)
+            time.sleep(hold_after)
+        finally:
+            pyautogui.mouseUp(button=button)
+        time.sleep(0.3)
+        after = foreground_title()
+        end = pyautogui.position()
+    return [TextContent(type="text", text=(
+        f"{button} 버튼 끌어 놓기 ({x0}, {y0}) → ({x1}, {y1}), 이동 {duration:.1f}초 — unverified"
+        f"(끌어 놓은 효과는 화면/UIA 로 확인 필요). 끝 위치: ({end[0]}, {end[1]}). 맨 앞 창: '{before}' → '{after}'"))]
 
 
 def _screenshot(region=None) -> list:

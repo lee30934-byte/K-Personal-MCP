@@ -102,11 +102,16 @@ async def run():
             r = await call("clip_paste_at", {"text": "x", "target_window": NO_WINDOW})
             check("대상 창 불일치 붙여넣기 → isError", r.isError is True and "입력하지 않았습니다" in text_of(r), text_of(r))
 
+            r = await call("cc_mouse_drag", {"from_x": 5, "from_y": 5, "to_x": 30, "to_y": 30, "target_window": NO_WINDOW})
+            check("대상 창 불일치 끌기 → isError", r.isError is True and "입력하지 않았습니다" in text_of(r), text_of(r))
+            r = await call("cc_mouse_drag", {"from_x": 5, "from_y": 5, "to_x": 99999, "to_y": 99999})
+            check("화면 밖 끌기 → isError", r.isError is True and "화면" in text_of(r) and "입력하지 않았습니다" in text_of(r), text_of(r))
+
             pos_after = text_of(await call("cc_mouse_position", {}))
-            check("거부된 클릭은 마우스를 움직이지 않음", pos_before == pos_after, f"{pos_before} → {pos_after}")
+            check("거부된 클릭·끌기는 마우스를 움직이지 않음", pos_before == pos_after, f"{pos_before} → {pos_after}")
 
             tools = {t.name: t for t in (await session.list_tools()).tools}
-            for name in ("cc_mouse_click", "cc_keyboard_type", "cc_keyboard_hotkey", "clip_paste_at"):
+            for name in ("cc_mouse_click", "cc_mouse_drag", "cc_keyboard_type", "cc_keyboard_hotkey", "clip_paste_at"):
                 check(f"{name} 스키마에 target_window", "target_window" in tools[name].inputSchema.get("properties", {}))
     print(f"\n결과: {_pass} 통과 / {_fail} 실패")
     return _fail
